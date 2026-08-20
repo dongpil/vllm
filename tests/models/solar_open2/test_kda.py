@@ -6,29 +6,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.models import solar_open2
+from vllm.model_executor.layers.mamba.gdn import solar_gdn_linear_attn as solar_kda
 
 pytestmark = pytest.mark.skip_global_cleanup
-
-
-@pytest.fixture(autouse=True)
-def clear_warmup_state():
-    caches = (
-        solar_open2._KDA_PREFILL_WARMED_SIGNATURES,
-        solar_open2._KDA_PREFILL_FAILED_ATTEMPTS,
-        solar_open2._KDA_PREFILL_STATE_DTYPE_FAILURES,
-    )
-    for cache in caches:
-        cache.clear()
-    yield
-    for cache in caches:
-        cache.clear()
 
 
 def _make_layer(warmup_tokens: int = 2048):
     return SimpleNamespace(
         local_num_heads=2,
         head_dim=4,
+        _prefill_kernels_warmed_up=False,
         _kda_prefill_warmup_tokens=warmup_tokens,
         A_log=torch.ones(2, dtype=torch.float32),
         dt_bias=torch.ones(2, dtype=torch.float32),
@@ -38,7 +25,7 @@ def _make_layer(warmup_tokens: int = 2048):
 
 
 def _warmup(layer, q_proj_states):
-    solar_open2.SolarOpen2KimiDeltaAttention._warmup_prefill_kernels(
+    solar_kda.SolarOpen2GatedDeltaNetAttention._warmup_prefill_kernels(
         layer, q_proj_states
     )
 
@@ -103,9 +90,9 @@ def test_kda_attention_op_registration_passes_opcheck(monkeypatch):
 
 
 def test_warmup_token_count_tracks_the_scheduler_batch_size():
-    count = solar_open2._kda_warmup_token_count
-    chunk = solar_open2.FLA_CHUNK_SIZE
-    cap = solar_open2._KDA_WARMUP_MAX_TOKENS
+    count = solar_kda._kda_warmup_token_count
+    chunk = solar_kda.FLA_CHUNK_SIZE
+    cap = solar_kda._KDA_WARMUP_MAX_TOKENS
 
     # Autotuning on a single chunk picks configs that lose ~20% on a real
     # prefill, so a realistic batch must not collapse back to one chunk.
@@ -125,40 +112,34 @@ def test_warmup_token_count_tracks_the_scheduler_batch_size():
         assert count(tiny) == chunk
 
 
-def test_warmup_runs_once_per_signature_at_the_configured_token_count(monkeypatch):
+def test_warmup_runs_once_per_layer_at_the_configured_token_count(monkeypatch):
     calls = []
 
     def fake_kernel(**kwargs):
         calls.append((kwargs["q"].shape[1], kwargs["cu_seqlens"].tolist()))
 
-    monkeypatch.setattr(solar_open2, "chunk_kda_with_fused_gate", fake_kernel)
+    monkeypatch.setattr(solar_kda, "chunk_kda_with_fused_gate", fake_kernel)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
+    layer = _make_layer(warmup_tokens=1024)
     q_proj_states = torch.empty(1, dtype=torch.float32)
-    _warmup(_make_layer(warmup_tokens=1024), q_proj_states)
-    # A second layer with the same signature reuses the warmed kernels.
-    _warmup(_make_layer(warmup_tokens=1024), q_proj_states)
+    _warmup(layer, q_proj_states)
+    # Every profile step calls into the layer; only the first one warms.
+    _warmup(layer, q_proj_states)
 
     assert calls == [(1024, [0, 1024])]
-    assert len(solar_open2._KDA_PREFILL_WARMED_SIGNATURES) == 1
 
 
-def test_failed_warmup_retries_are_bounded_per_signature(monkeypatch):
-    kernel_calls = 0
+def test_failed_warmup_does_not_break_the_profile_run(monkeypatch):
+    """A warmup failure costs performance, not the server.
+
+    The first inference falls back to autotuning inside the forward pass.
+    """
 
     def fail(**kwargs):
-        nonlocal kernel_calls
-        kernel_calls += 1
         raise RuntimeError("synthetic warmup failure")
 
-    monkeypatch.setattr(solar_open2, "chunk_kda_with_fused_gate", fail)
+    monkeypatch.setattr(solar_kda, "chunk_kda_with_fused_gate", fail)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
-    q_proj_states = torch.empty(1, dtype=torch.float32)
-    for _ in range(3):
-        _warmup(_make_layer(), q_proj_states)
-
-    # Bounded attempts, not one retry per layer: the real model has 36 KDA
-    # layers and a deterministic failure must not be retried by each of them.
-    assert kernel_calls == solar_open2._KDA_PREFILL_MAX_FAILED_ATTEMPTS
-    assert not solar_open2._KDA_PREFILL_WARMED_SIGNATURES
+    _warmup(_make_layer(), torch.empty(1, dtype=torch.float32))
